@@ -1,0 +1,113 @@
+# A tour of the core features on the local host only (no docker, no ssh).
+# Everything lands in a sandbox under /tmp; nothing outside it is touched.
+#
+# Run (from this directory):
+#   ../../resurrectool raise --assets assets.yaml -y        # bring the sandbox up to spec
+#   ../../resurrectool raise --assets assets.yaml --check   # converged: everything is ok
+#   ../../resurrectool raise --assets assets.yaml --plan    # offline preview, no effects
+#   ../../resurrectool raise --assets assets.yaml -D GREETING:hi -y --force-yeah  # -D beats every tier;
+#                                                       #   the changed file is a diff
+#   ../../resurrectool raise --assets assets.yaml --steps tag:teardown -y   # remove the sandbox
+#
+# Shows: vars and their tiers (file < env-type < asset platform), Darwin/Linux
+# refinements, default-steps + tags, path delivery (copy / symlink / list / inline
+# body), steps with skip-if (sh and py), exec helpers overridden per platform, hooks,
+# cwd, log to a file, artifact assertions, runtime system vars.
+vars:
+  SANDBOX: /tmp/resurrectool/samples/01-local-tour
+  GREETING: hello                     # overridable with -D GREETING:<text>
+  FLAVOR: generic
+
+environments:
+  local:                              # env-type tier: applies to any local target
+    vars: { FLAVOR: local }
+
+# File-global helpers, visible to every py action below.
+exec:
+  py-body: |
+    import os, shutil
+
+    def missing(cmds):
+        return [c for c in cmds if shutil.which(c) is None]
+
+    def platform_note():
+        return "generic"
+
+assets:
+  # Ordered selection for a bare `raise`; teardown is reachable only via --steps.
+  default-steps: [tag:deliver, tag:run]
+
+  # -- path: copy (the default delivery-method); re-delivered only when content differs
+  conf-copy:
+    type: path
+    tag: deliver
+    local-source-path: payload.conf     # relative to this yaml, not to cwd
+    target-path: ${SANDBOX}/etc/app.conf
+
+  # -- path: symlink to the committed source
+  conf-link:
+    type: path
+    tag: deliver
+    delivery-method: symlink
+    local-source-path: payload.conf
+    target-path: ${SANDBOX}/etc/app.link.conf
+
+  # -- path: a LIST of sources -> target-path is a directory, one entry per basename.
+  # The post hook fires once, only when something was actually delivered.
+  bundle:
+    type: path
+    tag: deliver
+    local-source-path: [payload.conf, assets.yaml]
+    target-path: ${SANDBOX}/bundle
+    hooks:
+      post__exec-sh-code: test -f ${SANDBOX}/bundle/payload.conf -a -f ${SANDBOX}/bundle/assets.yaml
+
+  # -- path: inline content, vars expanded. FLAVOR: file (generic) < env-type local
+  # (local) < this asset's platform refinement (macos / linux).
+  generated-env:
+    type: path
+    tag: deliver
+    target-path: ${SANDBOX}/etc/generated.env
+    environments:
+      local:
+        Darwin: { vars: { FLAVOR: macos } }
+        Linux:  { vars: { FLAVOR: linux } }
+    source-body: |
+      GREETING=${GREETING}
+      FLAVOR=${FLAVOR}
+
+  # -- step: py action; skip-if rc0 -> ok. Helpers come from the global exec tier,
+  # platform_note() is overridden per platform (same signature).
+  toolcheck:
+    type: step
+    tag: run
+    skip-if__exec-py-code: "missing(['sh', 'mkdir'])"      # [] -> falsy -> ok
+    exec-py-code: "print(platform_note()) or missing(['sh', 'mkdir'])"
+    environments:
+      local:
+        Darwin: { exec: { py-body: "def platform_note():\n    return 'on macOS'\n" } }
+        Linux:  { exec: { py-body: "def platform_note():\n    return 'on Linux'\n" } }
+
+  # -- step: shell, asset-level vars, cwd, output also logged to a local file,
+  # and an artifact that must exist afterwards. skip-if makes it converge.
+  make-report:
+    type: step
+    tag: run
+    vars:
+      OUT: ${SANDBOX}/out/report.txt
+    cwd: ${SANDBOX}
+    log: [stdout, 'file:${SANDBOX}/out/make-report.log']
+    skip-if: test -f ${OUT}
+    cmd: |
+      mkdir -p out
+      echo "${GREETING} from ${RSRCTL_ASSET_NAME} (${RSRCTL_ENV_TYPE}/${RSRCTL_PLATFORM})" > ${OUT}
+      cat ${OUT}
+    artifacts:
+      - ${SANDBOX}/out/report.txt
+
+  # -- teardown: not in default-steps; run with --steps tag:teardown
+  teardown:
+    type: step
+    tag: teardown
+    skip-if: test ! -e ${SANDBOX}
+    cmd: rm -rf ${SANDBOX}

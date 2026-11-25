@@ -1,0 +1,20 @@
+# Run (from this directory):  ../../resurrectool raise --assets README.yaml -y
+vars:
+  R: ${RSRCTL_ASSETS}/../../resurrectool raise --assets ${RSRCTL_ASSETS}/assets.yaml
+
+assets:
+  clean-start:
+    type: step
+    cmd: ${R} --env local --steps tag:teardown -y
+
+  raise:
+    type: step
+    cmd: ${R} -y --keep-docker-on-exit
+
+  check:
+    type: step
+    cmd: ${R} --check
+
+  teardown:
+    type: step
+    cmd: ${R} --env local --steps tag:teardown -y

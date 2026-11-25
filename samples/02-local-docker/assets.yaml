@@ -1,0 +1,101 @@
+# Brings up a throwaway Ubuntu container with docker compose and configures it.
+# Requires docker with the compose plugin; nothing on the host outside docker changes.
+#
+# Run (from this directory):
+#   ../../resurrectool raise --assets assets.yaml -y                         # up, configure, stop
+#   ../../resurrectool raise --assets assets.yaml -y --keep-docker-on-exit   # ...and leave it running
+#   ../../resurrectool raise --assets assets.yaml --check                    # converged: all ok
+#                                    # (--check never starts containers: keep it running first)
+#   ../../resurrectool raise --assets assets.yaml --env local --steps tag:teardown -y   # compose down
+#
+# Shows: a compose environment (inline compose-body + a Dockerfile staged via
+# compose-extra-paths + host-uid()/host-gid() build args), default-envs, env-type and
+# named-env vars, package (apt), repo, path delivery INTO the container, `where: local`
+# steps, and per-environment assets (teardown is n/a outside `local`).
+vars:
+  CONTAINER: resurrectool-sample-02
+  APP_DIR: /opt/app
+
+environments:
+  sandbox:
+    container: ${CONTAINER}
+    compose-project: resurrectool-sample-02
+    compose-extra-paths: [Dockerfile]
+    compose-vars:
+      HOST_UID: host-uid()
+      HOST_GID: host-gid()
+    compose-body: |
+      services:
+        box:
+          build:
+            context: .
+            dockerfile: Dockerfile
+            args: { UID: "${HOST_UID}", GID: "${HOST_GID}" }
+          image: resurrectool-sample-02
+          container_name: ${CONTAINER}
+          init: true
+          command: ["sleep", "infinity"]
+    vars:
+      GREETING: hello from the container
+      # the host checkout does not exist inside the container: run steps from /
+      RSRCTL_WORKDIR: /
+
+assets:
+  default-envs: [sandbox]
+  default-steps: [tag:setup]
+
+  # -- package: installed via apt, skipped when already present
+  pkg-jq:
+    type: package
+    tag: setup
+    system: apt
+    name: jq
+    hooks:
+      pre: { cmd: apt-get update -q }       # fires only when the package is missing
+
+  # -- repo: clone (re-points origin if the URL changes)
+  sample-repo:
+    type: repo
+    tag: setup
+    git-source: https://github.com/octocat/Hello-World
+    target-path: ${APP_DIR}/hello-world
+
+  # -- path: a copy from the host into the container, and inline content
+  app-config:
+    type: path
+    tag: setup
+    local-source-path: app.json
+    target-path: ${APP_DIR}/app.json
+
+  motd:
+    type: path
+    tag: setup
+    target-path: ${APP_DIR}/motd
+    source-body: |
+      ${GREETING} (${RSRCTL_ENV_NAME})
+
+  # -- step: reads what the assets above delivered
+  query-config:
+    type: step
+    tag: setup
+    cwd: ${APP_DIR}
+    skip-if: test "$(jq -r .name app.json)" = sample && test -f hello-world/README
+    cmd: jq . app.json && ls hello-world
+
+  # -- step on the local host, even when the target is the container
+  host-side:
+    type: step
+    tag: setup
+    where: local
+    skip-if: docker inspect -f '{{.State.Running}}' ${CONTAINER} | grep -q true
+    cmd: docker ps --filter name=${CONTAINER}
+
+  # -- teardown: run with `--env local`, so the container is not brought up first
+  teardown:
+    type: step
+    tag: teardown
+    environments:
+      local:
+        skip-if: "! docker inspect ${CONTAINER} >/dev/null 2>&1"
+        cmd: docker compose -p resurrectool-sample-02 down -v --rmi local --remove-orphans
+      default: {}

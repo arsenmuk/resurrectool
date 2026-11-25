@@ -1,0 +1,308 @@
+# One assets file that clones, builds and smoke-tests ninja in four shapes, selected
+# only by --env. The worker "machines" are containers on this host (sshd, and sshd +
+# its own dockerd), so the ssh flows run without any real remote host.
+#   local                         build on this host (needs git, python3, c++)
+#   ninja-dev                     build inside a dev container
+#   ninja-dev-n-ssh-build         from the dev container, build on a worker over ssh
+#   ninja-dev-n-ssh-docker-build  from the dev container, build in a container on the worker
+#
+# Run (from this directory); default-envs runs all four at once, as a per-env matrix:
+#   ../../resurrectool raise --assets assets.yaml -y --keep-docker-on-exit
+#   ../../resurrectool raise --assets assets.yaml --check
+#   ../../resurrectool raise --assets assets.yaml --env ninja-dev -y        # just one shape
+#   ../../resurrectool raise --assets assets.yaml --env local --steps tag:teardown -y
+#
+# Shows: env-type vars shared by several types, compose envs with multi-service
+# stacks, per-environment asset sections, repo + hooks, rsync-based skip-if.
+vars:
+  SANDBOX: /tmp/resurrectool/samples/03-ninja-multi-env
+  NINJA_REPO: https://github.com/ninja-build/ninja
+  DEV_MACHINE: resurrectool-sample-03-dev
+  WORKER_MACHINE: resurrectool-sample-03-worker
+
+environments:
+  # first let's define params by env types
+  local:
+    vars:
+      REPO: ${SANDBOX}/ninja
+      NINJA_BIN: ${REPO}/ninja
+      CXX: c++
+  local-docker:
+  ssh:
+  ssh-docker:
+    vars:
+      RSRCTL_WORKDIR: /               # the host checkout does not exist in the containers
+      REPO: /work/ninja
+      NINJA_BIN: ${REPO}/ninja
+      CXX: g++
+
+  # now, let's specialize envs
+  ninja-dev:
+    container: ${DEV_MACHINE}
+    compose-body: |
+      services:
+        dev:
+          build:
+            context: .
+            dockerfile_inline: |
+              FROM ubuntu:24.04
+              RUN apt-get update && apt-get install -yq g++ python3 git ca-certificates openssh-client rsync
+          image: resurrectool-sample-03-ninja-dev
+          container_name: ${DEV_MACHINE}
+          init: true
+          command: ["sleep", "infinity"]
+
+  ninja-dev-n-ssh-build:
+    container: ${DEV_MACHINE}-ssh
+    vars:
+      WORKER_HOST: root@${WORKER_MACHINE}-ssh
+    compose-body: |
+      services:
+        dev:
+          build:
+            context: .
+            dockerfile_inline: |
+              FROM ubuntu:24.04
+              RUN apt-get update && apt-get install -yq g++ python3 git ca-certificates openssh-client rsync
+          image: resurrectool-sample-03-ninja-dev
+          container_name: ${DEV_MACHINE}-ssh
+          init: true
+          volumes: [keys:/keys]
+          entrypoint: ["/bin/sh", "-c"]
+          command:
+            - |
+              set -e
+              mkdir -p /root/.ssh && chmod 700 /root/.ssh
+              [ -f /keys/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -f /keys/id_ed25519
+              cp /keys/id_ed25519 /root/.ssh/id_ed25519 && chmod 600 /root/.ssh/id_ed25519
+              printf 'Host *\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n' > /root/.ssh/config
+              exec sleep infinity
+        worker:
+          build:
+            context: .
+            dockerfile_inline: |
+              FROM ubuntu:24.04
+              RUN apt-get update && apt-get install -yq openssh-server g++ python3 git rsync ca-certificates
+          image: resurrectool-sample-03-ninja-worker
+          container_name: ${WORKER_MACHINE}-ssh
+          hostname: ${WORKER_MACHINE}-ssh
+          init: true
+          networks:
+            default:
+              aliases: [${WORKER_MACHINE}-ssh]
+          volumes: [keys:/keys]
+          entrypoint: ["/bin/sh", "-c"]
+          command:
+            - |
+              set -e
+              mkdir -p /root/.ssh /run/sshd /work && chmod 700 /root/.ssh
+              while [ ! -f /keys/id_ed25519.pub ]; do sleep 0.2; done
+              cat /keys/id_ed25519.pub > /root/.ssh/authorized_keys
+              chmod 600 /root/.ssh/authorized_keys
+              exec /usr/sbin/sshd -D -e
+      volumes:
+        keys:
+
+  ninja-dev-n-ssh-docker-build:
+    container: ${DEV_MACHINE}-dind
+    vars:
+      WORKER_HOST: root@${WORKER_MACHINE}-dind
+      WORKER_CONTAINER: ninja-worker
+    compose-body: |
+      services:
+        dev:
+          build:
+            context: .
+            dockerfile_inline: |
+              FROM ubuntu:24.04
+              RUN apt-get update && apt-get install -yq g++ python3 git ca-certificates openssh-client rsync
+          image: resurrectool-sample-03-ninja-dev
+          container_name: ${DEV_MACHINE}-dind
+          init: true
+          volumes: [keys:/keys]
+          entrypoint: ["/bin/sh", "-c"]
+          command:
+            - |
+              set -e
+              mkdir -p /root/.ssh && chmod 700 /root/.ssh
+              [ -f /keys/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -f /keys/id_ed25519
+              cp /keys/id_ed25519 /root/.ssh/id_ed25519 && chmod 600 /root/.ssh/id_ed25519
+              printf 'Host *\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n' > /root/.ssh/config
+              exec sleep infinity
+        worker:
+          build:
+            context: .
+            dockerfile_inline: |
+              # stage 1: the inner build container's toolchain, baked at image-build time
+              FROM ubuntu:24.04 AS toolchain
+              RUN apt-get update && apt-get install -yq --no-install-recommends g++ python3 git \
+                  && rm -rf /var/lib/apt/lists/*
+
+              # stage 2: the dind worker node itself (dockerd + sshd)
+              FROM ubuntu:24.04
+              RUN apt-get update && apt-get install -yq \
+                  openssh-server docker.io rsync git ca-certificates iproute2
+              # ship the toolchain rootfs inside the worker image; the entry script
+              # `docker import`s it locally so the inner container needs no pull / apt
+              COPY --from=toolchain / /opt/ninja-toolchain
+          image: resurrectool-sample-03-ninja-worker-dind
+          container_name: ${WORKER_MACHINE}-dind
+          hostname: ${WORKER_MACHINE}-dind
+          init: true
+          privileged: true            # required to run its own dockerd
+          networks:
+            default:
+              aliases: [${WORKER_MACHINE}-dind]
+          volumes: [keys:/keys]
+          entrypoint: ["/bin/sh", "-c"]
+          command:
+            - |
+              set -e
+              mkdir -p /root/.ssh /run/sshd /work/ninja && chmod 700 /root/.ssh
+              dockerd --host=unix:///var/run/docker.sock --storage-driver=vfs >/var/log/dockerd.log 2>&1 &
+              for i in $$(seq 1 60); do docker info >/dev/null 2>&1 && break; sleep 1; done
+              # import the baked toolchain rootfs as a local image (no pull, no apt, no network),
+              # then run the inner build container from it — provisioning is done before sshd starts
+              docker image inspect ninja-toolchain >/dev/null 2>&1 || \
+                tar -C /opt/ninja-toolchain -cf - . | docker import - ninja-toolchain
+              docker start ninja-worker >/dev/null 2>&1 || \
+                docker run -d --name ninja-worker -v /work/ninja:/work/ninja ninja-toolchain sleep infinity
+              while [ ! -f /keys/id_ed25519.pub ]; do sleep 0.2; done
+              cat /keys/id_ed25519.pub > /root/.ssh/authorized_keys
+              chmod 600 /root/.ssh/authorized_keys
+              exec /usr/sbin/sshd -D -e
+      volumes:
+        keys:
+
+assets:
+  default-envs: [local, ninja-dev, ninja-dev-n-ssh-build, ninja-dev-n-ssh-docker-build]
+  default-steps: [tag:build]
+
+  check-deps:
+    type: step
+    tag: build
+    environments:
+      local:
+        cwd: /
+        vars: { DEPS_CHECK_CMD: "command -v git >/dev/null && command -v python3 >/dev/null && command -v ${CXX} >/dev/null" }
+        skip-if: ${DEPS_CHECK_CMD}
+        cmd: ${DEPS_CHECK_CMD}
+      ninja-dev:
+        cwd: /
+        vars: { DEPS_CHECK_CMD: "command -v git >/dev/null && command -v python3 >/dev/null && command -v ${CXX} >/dev/null" }
+        skip-if: ${DEPS_CHECK_CMD}
+        cmd: ${DEPS_CHECK_CMD}
+      ninja-dev-n-ssh-build:
+        cwd: /
+        vars: { DEPS_CHECK_CMD: "command -v git >/dev/null && command -v python3 >/dev/null && command -v ${CXX} >/dev/null" }
+        skip-if: ${DEPS_CHECK_CMD} && ssh -o ConnectTimeout=2 ${WORKER_HOST} "${DEPS_CHECK_CMD}" 2>/dev/null
+        cmd: |
+          set -e
+          ${DEPS_CHECK_CMD}
+          for i in $(seq 1 20); do
+            ssh -o ConnectTimeout=2 ${WORKER_HOST} "${DEPS_CHECK_CMD}" 2>/dev/null && exit 0
+            sleep 1
+          done
+          echo "worker host not ready: ${WORKER_HOST}" >&2; exit 1
+      ninja-dev-n-ssh-docker-build:
+        cwd: /
+        vars: { DEPS_CHECK_CMD: "command -v git >/dev/null && command -v python3 >/dev/null && command -v ${CXX} >/dev/null" }
+        skip-if: ${DEPS_CHECK_CMD} && ssh -o ConnectTimeout=2 ${WORKER_HOST} "docker exec ${WORKER_CONTAINER} sh -c '${DEPS_CHECK_CMD}'" 2>/dev/null
+        cmd: |
+          set -e
+          ${DEPS_CHECK_CMD}
+          for i in $(seq 1 30); do
+            ssh -o ConnectTimeout=2 ${WORKER_HOST} "docker exec ${WORKER_CONTAINER} sh -c '${DEPS_CHECK_CMD}'" 2>/dev/null && exit 0
+            echo "  ...waiting for the worker build container ($i/30)"
+            sleep 2
+          done
+          echo "worker container not ready: ${WORKER_HOST}/${WORKER_CONTAINER}" >&2; exit 1
+      default:                          # n/a anywhere else
+
+  # clone locally (in the dev container); the worker flows also clone on the worker
+  clone-repo:
+    type: repo
+    tag: build
+    git-source: ${NINJA_REPO}
+    target-path: ${REPO}
+    environments:
+      ninja-dev-n-ssh-build:
+        hooks: { post: { cmd: "ssh ${WORKER_HOST} 'test -d ${REPO}/.git || git clone ${NINJA_REPO} ${REPO}'" } }
+      ninja-dev-n-ssh-docker-build:
+        hooks: { post: { cmd: "ssh ${WORKER_HOST} 'test -d ${REPO}/.git || git clone ${NINJA_REPO} ${REPO}'" } }
+
+  # push local edits to the worker; skipped when rsync's dry run reports nothing to send
+  rsync-changes:
+    type: step
+    tag: build
+    environments:
+      ninja-dev-n-ssh-build:
+        cwd: /
+        vars: { RSYNC: "rsync -aO --exclude .git --exclude /ninja --exclude /build ${REPO}/ ${WORKER_HOST}:${REPO}/" }
+        skip-if: out=$(${RSYNC} -ni 2>/dev/null) && test -z "$out"
+        cmd: ${RSYNC}
+      ninja-dev-n-ssh-docker-build:
+        cwd: /
+        vars: { RSYNC: "rsync -aO --exclude .git --exclude /ninja --exclude /build ${REPO}/ ${WORKER_HOST}:${REPO}/" }
+        skip-if: out=$(${RSYNC} -ni 2>/dev/null) && test -z "$out"
+        cmd: ${RSYNC}
+      default:                          # n/a anywhere else
+
+  build:
+    type: step
+    tag: build
+    environments:
+      local:
+        cwd: ${REPO}
+        skip-if: test -x ${NINJA_BIN}
+        cmd: CXX=${CXX} python3 configure.py --bootstrap
+      ninja-dev:
+        cwd: ${REPO}
+        skip-if: test -x ${NINJA_BIN}
+        cmd: CXX=${CXX} python3 configure.py --bootstrap
+      ninja-dev-n-ssh-build:
+        cwd: /
+        skip-if: ssh ${WORKER_HOST} 'test -x ${NINJA_BIN}'
+        cmd: ssh ${WORKER_HOST} 'cd ${REPO} && CXX=${CXX} python3 configure.py --bootstrap'
+      ninja-dev-n-ssh-docker-build:
+        cwd: /
+        skip-if: ssh ${WORKER_HOST} "docker exec ${WORKER_CONTAINER} sh -c 'test -x ${NINJA_BIN}'"
+        cmd: ssh ${WORKER_HOST} "docker exec ${WORKER_CONTAINER} sh -c 'cd ${REPO} && CXX=${CXX} python3 configure.py --bootstrap'"
+      default:                          # n/a anywhere else
+
+  # run the fresh binary where it was built; skip-if == cmd, so --check runs it too
+  smoke:
+    type: step
+    tag: build
+    environments:
+      local:
+        cwd: /
+        skip-if: ${NINJA_BIN} --version
+        cmd: ${NINJA_BIN} --version
+      ninja-dev:
+        cwd: /
+        skip-if: ${NINJA_BIN} --version
+        cmd: ${NINJA_BIN} --version
+      ninja-dev-n-ssh-build:
+        cwd: /
+        skip-if: ssh ${WORKER_HOST} '${NINJA_BIN} --version'
+        cmd: ssh ${WORKER_HOST} '${NINJA_BIN} --version'
+      ninja-dev-n-ssh-docker-build:
+        cwd: /
+        skip-if: ssh ${WORKER_HOST} "docker exec ${WORKER_CONTAINER} ${NINJA_BIN} --version"
+        cmd: ssh ${WORKER_HOST} "docker exec ${WORKER_CONTAINER} ${NINJA_BIN} --version"
+      default:                          # n/a anywhere else
+
+  teardown:
+    type: step
+    tag: teardown
+    environments:
+      local:
+        cmd: |
+          rm -rf ${SANDBOX}
+          for p in ninja-dev ninja-dev-n-ssh-build ninja-dev-n-ssh-docker-build; do
+            docker compose -p "$p" down -v --remove-orphans >/dev/null 2>&1 || true
+          done
+          docker rm -f ${DEV_MACHINE} ${DEV_MACHINE}-ssh ${WORKER_MACHINE}-ssh \
+            ${DEV_MACHINE}-dind ${WORKER_MACHINE}-dind >/dev/null 2>&1 || true
+      default:                          # n/a anywhere else
